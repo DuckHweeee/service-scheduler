@@ -1,5 +1,16 @@
 # Video script — text only, no voice-over (target 5:30; brief: 5–10 min, never go under 5:00)
 
+> **Narrated cut (5:20, voice-over).** The submission now has a voice. What to say, line by line, is in
+> [NARRATION.md](NARRATION.md) (generated from `scripts/narration.mjs`); the sections and captions below are the
+> storyboard it follows, trimmed to fit. Procedure:
+>
+> 1. `node scripts/record-voice.mjs` — read each line into the mic (Enter = start/stop, k = keep, r = redo).
+> 2. `node scripts/narration-timing.mjs` — predicted length; under 5:20 is padded on the closing card, over means trim or speed up.
+> 3. `node scripts/record-video.mjs <dir>` and `NARRATE=1 node scripts/record-flow.mjs <dir>/flow` — both wait for your real recordings.
+> 4. `node scripts/build-narrated-video.mjs <dir> docs/submission-video.mp4` — mixes, joins, fits to 5:20.
+>
+> Without a recording for a line, macOS `say` (or ElevenLabs via `ELEVENLABS_API_KEY` + `ELEVENLABS_VOICE_ID`) fills in.
+
 Every line in quotes is an **on-screen caption** (burned-in subtitle or text card), not spoken. Keep each caption to
 1–2 lines and on screen at least 4 s; viewers read ~3 words/second. `[ ]` is what's being shown. The captioning
 approach is the same one used for [walkthrough.mp4](walkthrough.mp4) (see `scripts/record-flow.mjs`).
