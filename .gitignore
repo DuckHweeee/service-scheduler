@@ -12,3 +12,4 @@ test-results/
 .claude/worktrees/
 reports/
 .stryker-tmp/
+voice-over/

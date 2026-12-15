@@ -1,5 +1,6 @@
-// Records the full product walkthrough (≈2.5 min) against a running stack, with chapter cards and captions burned
-// into the page, so it can be narrated live or watched on mute.
+// Records the full product walkthrough against a running stack, with chapter cards and captions burned into the
+// page. With NARRATE=1 every caption and chapter card is also spoken (scripts/narration.mjs): the recording waits for
+// the voice and writes <outDir>/flow.timeline.json for scripts/build-narrated-video.mjs. Without it: ≈2.5 min, silent.
 //
 //   docker compose --profile app up --build -d --wait
 //   docker compose --profile app run --rm -e SEED=always migrate     # clean data
@@ -7,13 +8,17 @@
 //   ffmpeg -i <webm> -c:v libx264 -pix_fmt yuv420p -crf 20 -movflags +faststart docs/walkthrough.mp4
 //
 // Needs the API reachable at API_URL (default http://localhost:3000) for the "somebody else booked it" step, and
-// should run before ~14:00 local so same-day slots still exist. It creates real appointments.
+// should run before ~14:00 local so same-day slots still exist (or pin the clock: CLOCK_OVERRIDE on the stack plus
+// FAKE_NOW here, same value). It creates real appointments.
 import { randomUUID } from 'node:crypto';
 import { chromium } from '@playwright/test';
+import { createNarrator } from './lib/narrator.mjs';
+import { FLOW } from './narration.mjs';
 
 const OUT = process.argv[2] ?? 'test-results/flow';
 const WEB = process.env.WEB_URL ?? 'http://localhost:5173';
 const API = process.env.API_URL ?? 'http://localhost:3000';
+const voice = process.env.NARRATE === '1' ? await createNarrator(`${OUT}/audio`, Object.values(FLOW)) : null;
 
 // ---- helpers: someone else takes a slot (background customers own VEH-03.. one vehicle each) ----
 const BACKGROUND_ICE = ['VEH-03', 'VEH-05', 'VEH-06', 'VEH-07', 'VEH-09', 'VEH-11', 'VEH-12', 'VEH-13'];
@@ -43,13 +48,19 @@ async function takeSlot(service, date, startTime) {
 }
 
 // ---- recording setup ----
-const browser = await chromium.launch({ slowMo: 300 });
+const browser = await chromium.launch({ slowMo: voice ? 200 : 300 });
 const context = await browser.newContext({
   viewport: { width: 1280, height: 800 },
   recordVideo: { dir: OUT, size: { width: 1280, height: 800 } },
 });
+voice?.start();
+// FAKE_NOW=2026-10-20T09:10:00+07:00 pins the browser's "today" to match an API started with the same CLOCK_OVERRIDE,
+// so the same-day chapter can be recorded outside business hours.
+if (process.env.FAKE_NOW) await context.clock.setFixedTime(new Date(process.env.FAKE_NOW));
 const page = await context.newPage();
 const pause = (ms) => page.waitForTimeout(ms);
+const availabilityCalls = [];
+page.on('request', (r) => r.url().includes('/availability?') && availabilityCalls.push(new URL(r.url())));
 
 // Overlay: a caption bar and a full-screen chapter card, re-created after full page loads.
 await page.addInitScript(() => {
@@ -92,16 +103,23 @@ await page.addInitScript(() => {
     el.style.opacity = title ? '1' : '0';
   };
 });
-const say = async (text, ms = 2200) => {
+// Spoken line for a caption (`override` for captions built at run time). Returns its length in ms.
+const speak = (key, override) => (voice && (override ?? FLOW[key]) ? voice.cue(override ?? FLOW[key]) : 0);
+// A caption stays for `ms`, or until its narration has finished (+0.4 s) if that is longer. When narrating, captions
+// with no line in scripts/narration.mjs are skipped, which is how the video is cut down to 5:20.
+const say = async (text, ms = 2200, override) => {
+  if (voice && text && !(override ?? FLOW[text])) return;
   await page.evaluate((t) => window.__say?.(t), text);
-  if (ms) await pause(ms);
+  const spoken = speak(text, override);
+  if (ms || spoken) await pause(Math.max(spoken ? 0 : ms, spoken ? spoken + 400 : 0));
 };
+// Chapter cards separate the topics; when narrating they are short and silent.
 const chapter = async (n, title, sub) => {
   await say('', 0);
-  await page.evaluate(([t, s]) => window.__card?.(t, s), [`${n}. ${title}`, sub]);
-  await pause(2600);
+  await page.evaluate(([t, s]) => window.__card?.(t, s), [n ? `${n}. ${title}` : title, sub]);
+  await pause(voice ? 1200 : 2600);
   await page.evaluate(() => window.__card?.(''));
-  await pause(400);
+  await pause(voice ? 300 : 400);
 };
 const go = async (path) => {
   await page.goto(`${WEB}${path}`);
@@ -143,7 +161,7 @@ await page.evaluate(() => window.scrollTo({ top: 0, behavior: 'smooth' }));
 await say('Booked. You get a booking number and the exact bay and technician.', 3000);
 
 // ===== 2. Record =====
-await chapter(2, 'Your appointment', 'Everything about it on one page — and how it was booked.');
+if (!voice) await chapter(2, 'Your appointment', 'Everything about it on one page — and how it was booked.');
 await page.getByRole('link', { name: 'See your appointment' }).click();
 await pause(1500);
 await say('Who and what is involved: customer, vehicle, technician, service bay.', 3000);
@@ -164,15 +182,12 @@ const label = await chosen.getAttribute('aria-label'); // "10:00 to 10:45, Free"
 const startTime = /^(\d\d:\d\d)/.exec(label)[1];
 const dateText = await dates().nth(1).innerText();
 await chosen.click();
-await say(`You pick ${startTime}…`, 1800);
+await say(`You pick ${startTime}…`, 1800, FLOW['You pick…']);
 // resolve the ISO date of the pressed date button from the availability call the page made
-const isoDate = await page.evaluate(() => {
-  const p = performance
-    .getEntriesByType('resource')
-    .filter((e) => e.name.includes('/availability?'))
-    .pop();
-  return new URL(p.name).searchParams.get('date');
-});
+const isoDate = availabilityCalls
+  .filter((u) => u.searchParams.get('serviceType') === 'OIL_CHANGE')
+  .pop()
+  .searchParams.get('date');
 await takeSlot('OIL_CHANGE', isoDate, startTime);
 await say('…but somebody else just booked it.', 1600);
 await page.getByRole('button', { name: 'Confirm appointment' }).click();
@@ -254,21 +269,24 @@ await page
 await say('Checked in. Late same-day customers are released automatically for the next person.', 3600);
 
 // ===== 7. Cancel =====
-await chapter(7, 'Cancelling', 'Free the time for someone else, in one step.');
-await go('/appointments');
-await say('"My appointments": upcoming, past, and cancelled or missed.', 3000);
-// The checked-in express job is first in the list and can no longer be cancelled: open the rescheduled brake job.
-await page
-  .getByRole('list', { name: 'Upcoming' })
-  .getByRole('link', { name: /Brake pad replacement/ })
-  .first()
-  .click();
-await pause(1500);
-await page.getByRole('button', { name: 'Cancel appointment' }).click();
-await say('A clear confirmation — it says what will happen.', 2800);
-await page.getByRole('dialog').getByRole('button', { name: 'Yes, cancel it' }).click();
-await page.getByText('This appointment is cancelled.').waitFor();
-await say('Cancelled. Its time is free again for other customers.', 3200);
+// (left out of the narrated cut: it has to fit 5:20)
+if (!voice) {
+  await chapter(7, 'Cancelling', 'Free the time for someone else, in one step.');
+  await go('/appointments');
+  await say('"My appointments": upcoming, past, and cancelled or missed.', 3000);
+  // The checked-in express job is first in the list and can no longer be cancelled: open the rescheduled brake job.
+  await page
+    .getByRole('list', { name: 'Upcoming' })
+    .getByRole('link', { name: /Brake pad replacement/ })
+    .first()
+    .click();
+  await pause(1500);
+  await page.getByRole('button', { name: 'Cancel appointment' }).click();
+  await say('A clear confirmation — it says what will happen.', 2800);
+  await page.getByRole('dialog').getByRole('button', { name: 'Yes, cancel it' }).click();
+  await page.getByText('This appointment is cancelled.').waitFor();
+  await say('Cancelled. Its time is free again for other customers.', 3200);
+}
 
 await chapter(
   '',
@@ -276,5 +294,6 @@ await chapter(
   'Book · Conflict-safe · Reschedule · Same-day Express · Service board · Cancel',
 );
 
+voice?.save(`${OUT}/flow.timeline.json`);
 await context.close();
 await browser.close();
